@@ -1096,6 +1096,23 @@ class TestConvertRobustness:
         zj = json.loads((out / "SYNTHPLATE.zarr" / "A" / "1" / "0" / "zarr.json").read_text())
         assert zj["attributes"]["missing_planes"] == [gone.relative_to(exp_dir / "images").as_posix()]
 
+    def test_unreadable_tiff_zero_filled_and_recorded(self, tmp_path, capsys):
+        import zarr as _zarr
+        exp_dir = _make_experiment_dir(tmp_path, n_planes=2)
+        self._fill(exp_dir, 1, 7)
+        bad = next((exp_dir / "images").rglob("*p02-ch01t01.tiff"))
+        bad.write_bytes(bad.read_bytes()[:20])   # truncated export, as on HCR WARD00056 / WARD00060
+        out = tmp_path / "out"; out.mkdir()
+        convert(exp_dir, out)
+
+        assert "missing on disk or unreadable" in capsys.readouterr().out
+        field = out / "SYNTHPLATE.zarr" / "A" / "1" / "0"
+        zj = json.loads((field / "zarr.json").read_text())
+        assert zj["attributes"]["unreadable_planes"] == [bad.relative_to(exp_dir / "images").as_posix()]
+        assert "missing_planes" not in zj["attributes"]
+        data = _level0(_zarr.open_group(str(field), mode="r"))[:]
+        assert (data[0, 0, 0] == 7).all() and (data[0, 0, 1] == 0).all()
+
 
 def test_n_workers_respects_slurm_allocation(monkeypatch):
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "6")
