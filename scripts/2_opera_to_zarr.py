@@ -39,6 +39,7 @@ from tifffile import imread as tiff_imread
 
 N_WORKERS = max(1, int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count())) - 2)  # cpu_count() is the whole node under SLURM
 ZARR_FORMAT = 3
+PYRAMID_LEVELS = 5  # downsampled levels below full res: 2160 px -> 1080 ... 68 px, for napari progressive loading
 NS = {"h": "43B2A954-E3C3-47E1-B392-6635266B0DD3/HarmonyV7"}
 # Display colors keyed by Harmony channel NAME: acquisition order differs between
 # exports (D28 Rep1 DAPI = ch1; 40x WARD00048 DAPI = ch4), so a positional palette
@@ -247,6 +248,7 @@ def write_field_zarr(
     chunks[-2] = min(shape[-2], 1024)
     chunks[-1] = min(shape[-1], 1024)
     dask_data = da.from_array(image_data, chunks=tuple(chunks))
+    levels = min(PYRAMID_LEVELS, int(np.log2(min(shape[-2:]))))  # ome-zarr 0.13 crashes on 0-px levels
 
     axes = [
         {"name": "t", "type": "time", "unit": "second"},
@@ -255,10 +257,11 @@ def write_field_zarr(
         {"name": "y", "type": "space", "unit": "micrometer"},
         {"name": "x", "type": "space", "unit": "micrometer"},
     ]
+    # One transform per pyramid level; each level halves Y/X only (Z is a handful of planes).
     coord_transforms = [[{
         "type": "scale",
-        "scale": [1.0, 1.0, pixel_size_z_um, pixel_size_xy_um, pixel_size_xy_um],
-    }]]
+        "scale": [1.0, 1.0, pixel_size_z_um, pixel_size_xy_um * 2**lvl, pixel_size_xy_um * 2**lvl],
+    }] for lvl in range(levels + 1)]
     dtype_max = float(np.iinfo(image_data.dtype).max)
     omero_channels = [
         {
@@ -275,7 +278,7 @@ def write_field_zarr(
         group=root,
         axes=axes,
         coordinate_transformations=coord_transforms,
-        scaler=Scaler(method="gaussian", downscale=2, max_layer=0, labeled=False),
+        scaler=Scaler(method="gaussian", downscale=2, max_layer=levels, labeled=False),
         omero={"channels": omero_channels},
     )
 
