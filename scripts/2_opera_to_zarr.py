@@ -35,10 +35,11 @@ import pandas as pd
 import zarr
 from ome_zarr.scale import Scaler
 from ome_zarr.writer import write_image
-from tifffile import imread as tiff_imread
+from tifffile import TiffFileError, imread as tiff_imread
 
 N_WORKERS = max(1, int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count())) - 2)  # cpu_count() is the whole node under SLURM
 ZARR_FORMAT = 3
+PYRAMID_LEVELS = 5  # downsampled levels below full res: 2160 px -> 1080 ... 68 px, for napari progressive loading
 NS = {"h": "43B2A954-E3C3-47E1-B392-6635266B0DD3/HarmonyV7"}
 # Display colors keyed by Harmony channel NAME: acquisition order differs between
 # exports (D28 Rep1 DAPI = ch1; 40x WARD00048 DAPI = ch4), so a positional palette
@@ -247,6 +248,7 @@ def write_field_zarr(
     chunks[-2] = min(shape[-2], 1024)
     chunks[-1] = min(shape[-1], 1024)
     dask_data = da.from_array(image_data, chunks=tuple(chunks))
+    levels = min(PYRAMID_LEVELS, int(np.log2(min(shape[-2:]))))  # ome-zarr 0.13 crashes on 0-px levels
 
     axes = [
         {"name": "t", "type": "time", "unit": "second"},
@@ -255,10 +257,11 @@ def write_field_zarr(
         {"name": "y", "type": "space", "unit": "micrometer"},
         {"name": "x", "type": "space", "unit": "micrometer"},
     ]
+    # One transform per pyramid level; each level halves Y/X only (Z is a handful of planes).
     coord_transforms = [[{
         "type": "scale",
-        "scale": [1.0, 1.0, pixel_size_z_um, pixel_size_xy_um, pixel_size_xy_um],
-    }]]
+        "scale": [1.0, 1.0, pixel_size_z_um, pixel_size_xy_um * 2**lvl, pixel_size_xy_um * 2**lvl],
+    }] for lvl in range(levels + 1)]
     dtype_max = float(np.iinfo(image_data.dtype).max)
     omero_channels = [
         {
@@ -275,7 +278,7 @@ def write_field_zarr(
         group=root,
         axes=axes,
         coordinate_transformations=coord_transforms,
-        scaler=Scaler(method="gaussian", downscale=2, max_layer=0, labeled=False),
+        scaler=Scaler(method="gaussian", downscale=2, max_layer=levels, labeled=False),
         omero={"channels": omero_channels},
     )
 
@@ -377,29 +380,36 @@ def _process_field(args):
     stack = np.zeros((1, n_channels, n_planes, img_size_y, img_size_x), dtype=np.uint16)
     acq_meta = []
     missing = []      # listed in image.index.txt but absent on disk → plane stays zero
+    unreadable = []   # present but damaged (truncated export) → plane stays zero
 
     for ch_idx, plane_idx, url, acq in acq_rows:
         tiff_path = img_dir / url
         if not tiff_path.exists():
             missing.append(url)
             continue
-        stack[0, ch_idx, plane_idx] = tiff_imread(str(tiff_path))
+        try:
+            stack[0, ch_idx, plane_idx] = tiff_imread(str(tiff_path))
+        except TiffFileError:
+            unreadable.append(url)
+            continue
         if acq is not None:
             acq_meta.append(acq)
 
     write_field_zarr(Path(field_path), stack, channel_names, px_um, z_spacing_um)
 
     zj_path = Path(field_path) / "zarr.json"
-    if zj_path.exists() and (acq_meta or missing):
+    if zj_path.exists() and (acq_meta or missing or unreadable):
         zj = json.loads(zj_path.read_text())
         attrs = zj.setdefault("attributes", {})
         if acq_meta:
             attrs["acquisition_metadata"] = acq_meta
         if missing:
             attrs["missing_planes"] = missing     # zero-filled; readers can mask them
+        if unreadable:
+            attrs["unreadable_planes"] = unreadable
         zj_path.write_text(json.dumps(zj, indent=2))
 
-    return missing
+    return missing + unreadable
 
 
 # ---------------------------------------------------------------------------
@@ -521,9 +531,9 @@ def convert(experiment_dir: Path, output_dir: Path | None = None,
 
     if missing_by_field:
         n_missing = sum(len(v) for v in missing_by_field.values())
-        print(f"\n[WARNING] {n_missing} TIFF(s) listed in image.index.txt are missing on disk, "
+        print(f"\n[WARNING] {n_missing} TIFF(s) listed in image.index.txt are missing on disk or unreadable, "
               f"in {len(missing_by_field)} field(s); those planes are zero-filled and listed under "
-              f"'missing_planes' in each field's zarr.json. First: "
+              f"'missing_planes' / 'unreadable_planes' in each field's zarr.json. First: "
               f"{next(iter(missing_by_field.values()))[0]}")
 
     elapsed = time.time() - t0

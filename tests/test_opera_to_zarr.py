@@ -48,6 +48,11 @@ write_field_zarr = _mod.write_field_zarr
 _process_field = _mod._process_field
 convert = _mod.convert
 
+
+def _level0(grp):
+    """Full-res array; ome-zarr names it "0" (0.13, production) or "s0" (0.18)."""
+    return grp[grp.attrs["ome"]["multiscales"][0]["datasets"][0]["path"]]
+
 # ---------------------------------------------------------------------------
 # XML namespace used throughout
 # ---------------------------------------------------------------------------
@@ -678,9 +683,24 @@ class TestWriteFieldZarr:
         arr = self._make_array()
         write_field_zarr(tmp_path / "field", arr, ["DAPI", "GFP"], 0.297, 1.0)
         grp = _zarr.open_group(str(tmp_path / "field"), mode="r")
-        # ome-zarr writes pyramid levels as "s0", "s1", … (not "0", "1")
-        arr_back = grp["s0"]
+        arr_back = _level0(grp)
         assert arr_back.dtype == np.uint16
+
+    def test_pyramid_levels_halve_yx_only(self, tmp_path):
+        import zarr as _zarr
+
+        arr = self._make_array(n_channels=2, n_planes=3, h=64, w=64)
+        write_field_zarr(tmp_path / "field", arr, ["DAPI", "GFP"], 0.25, 1.0)
+        zj = json.loads((tmp_path / "field" / "zarr.json").read_text())
+        datasets = zj["attributes"]["ome"]["multiscales"][0]["datasets"]
+        assert len(datasets) == _mod.PYRAMID_LEVELS + 1
+        grp = _zarr.open_group(str(tmp_path / "field"), mode="r")
+        s0 = datasets[0]["coordinateTransformations"][0]["scale"]
+        for lvl, ds in enumerate(datasets):
+            assert grp[ds["path"]].shape == (1, 2, 3, 64 >> lvl, 64 >> lvl)
+            s = ds["coordinateTransformations"][0]["scale"]
+            assert s[:3] == pytest.approx(s0[:3])
+            assert s[3:] == pytest.approx([s0[3] * 2**lvl, s0[4] * 2**lvl])
 
     def test_single_channel(self, tmp_path):
         arr = self._make_array(n_channels=1)
@@ -728,7 +748,7 @@ class TestProcessField:
         import zarr as _zarr
 
         grp = _zarr.open_group(str(tmp_path / "field"), mode="r")
-        data = grp["s0"][:]
+        data = _level0(grp)[:]
         assert np.all(data == 0)
 
     def test_acq_metadata_only_for_ch_idx_zero(self, tmp_path):
@@ -788,7 +808,7 @@ class TestProcessField:
         ]
         _process_field(self._args(tmp_path / "field", img_root, acq_rows))
 
-        data = _zarr.open_group(str(tmp_path / "field"), mode="r")["s0"][:]
+        data = _level0(_zarr.open_group(str(tmp_path / "field"), mode="r"))[:]
         assert (data[0, 0] == 10).all(), "ch_idx 0 slot must hold the ch0 TIFF"
         assert (data[0, 1] == 20).all(), "ch_idx 1 slot must hold the ch1 TIFF"
 
@@ -884,8 +904,7 @@ class TestConvertSynthetic:
 
         # field_idx=0 (field_num=1 → field_idx=0)
         field_grp = _zarr.open_group(str(out_dir / "SYNTHPLATE.zarr" / "A" / "1" / "0"), mode="r")
-        # ome-zarr writes pyramid levels as "s0", "s1", … not "0", "1"
-        arr = field_grp["s0"]
+        arr = _level0(field_grp)
         # Shape is (1, C, Z, H, W)
         assert arr.ndim == 5
         assert arr.shape[0] == 1      # T
@@ -954,7 +973,7 @@ class TestConvertSynthetic:
         plate = out_dir / "SYNTHPLATE.zarr"
         zj = json.loads((plate / "zarr.json").read_text())
         assert len(zj["attributes"]["ome"]["plate"]["wells"]) == 1
-        arr = _zarr.open_group(str(plate / "A" / "1" / "0"), mode="r")["s0"]
+        arr = _level0(_zarr.open_group(str(plate / "A" / "1" / "0"), mode="r"))
         assert arr.shape[:3] == (1, 2, 2)
         assert arr.dtype == np.uint16
 
@@ -1020,7 +1039,7 @@ def test_real_data_convert(real_data_dir, tmp_path_factory):
         "well zarr.json must exist"
 
     grp = _zarr.open_group(str(field_path), mode="r")
-    arr = grp["s0"]  # ome-zarr names pyramid levels s0, s1, …
+    arr = _level0(grp)
     assert arr.ndim == 5
     t, c, z, h, w = arr.shape
     assert t == 1
@@ -1060,7 +1079,7 @@ class TestConvertRobustness:
 
         import zarr as _zarr
         field = out / "SYNTHPLATE.zarr" / "A" / "1" / "0"
-        data = _zarr.open_group(str(field), mode="r")["s0"][:]
+        data = _level0(_zarr.open_group(str(field), mode="r"))[:]
         labels = [c["label"] for c in
                   json.loads((field / "zarr.json").read_text())["attributes"]["ome"]["omero"]["channels"]]
         assert labels == ["DAPI", "Alexa 488"]
@@ -1076,6 +1095,23 @@ class TestConvertRobustness:
         assert "[WARNING] 1 TIFF(s) listed in image.index.txt are missing" in capsys.readouterr().out
         zj = json.loads((out / "SYNTHPLATE.zarr" / "A" / "1" / "0" / "zarr.json").read_text())
         assert zj["attributes"]["missing_planes"] == [gone.relative_to(exp_dir / "images").as_posix()]
+
+    def test_unreadable_tiff_zero_filled_and_recorded(self, tmp_path, capsys):
+        import zarr as _zarr
+        exp_dir = _make_experiment_dir(tmp_path, n_planes=2)
+        self._fill(exp_dir, 1, 7)
+        bad = next((exp_dir / "images").rglob("*p02-ch01t01.tiff"))
+        bad.write_bytes(bad.read_bytes()[:20])   # truncated export, as on HCR WARD00056 / WARD00060
+        out = tmp_path / "out"; out.mkdir()
+        convert(exp_dir, out)
+
+        assert "missing on disk or unreadable" in capsys.readouterr().out
+        field = out / "SYNTHPLATE.zarr" / "A" / "1" / "0"
+        zj = json.loads((field / "zarr.json").read_text())
+        assert zj["attributes"]["unreadable_planes"] == [bad.relative_to(exp_dir / "images").as_posix()]
+        assert "missing_planes" not in zj["attributes"]
+        data = _level0(_zarr.open_group(str(field), mode="r"))[:]
+        assert (data[0, 0, 0] == 7).all() and (data[0, 0, 1] == 0).all()
 
 
 def test_n_workers_respects_slurm_allocation(monkeypatch):
